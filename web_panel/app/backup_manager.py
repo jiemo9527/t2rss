@@ -21,7 +21,11 @@ class BackupManager:
         self.ensure_directory()
         backups: List[Dict[str, Any]] = []
         for file_path in sorted(self.backups_dir.glob("*.zip"), reverse=True):
-            stat = file_path.stat()
+            try:
+                stat = file_path.stat()
+            except FileNotFoundError:
+                # Scheduled cleanup may remove a temporary upload while listing.
+                continue
             backups.append(
                 {
                     "name": file_path.name,

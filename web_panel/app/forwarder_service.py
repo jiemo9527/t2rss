@@ -1761,6 +1761,7 @@ class ForwarderRunner:
         self._current_task: Optional[Any] = None
         self._auto_task: Optional[Any] = None
         self._stop_event = asyncio.Event()
+        self.maintenance_lock = asyncio.Lock()
         self._manual_stop_requested = False
         self._current_started_at: Optional[str] = None
         self.last_result: Optional[Dict[str, Any]] = None
@@ -1777,7 +1778,7 @@ class ForwarderRunner:
         }
 
     async def trigger(self, trigger: str = "manual") -> bool:
-        if self.is_running:
+        if self.is_running or self.maintenance_lock.locked():
             return False
 
         self._manual_stop_requested = False
@@ -1910,6 +1911,10 @@ class ForwarderRunner:
                 interval_minutes = max(1, panel_settings.auto_run_interval_minutes)
 
                 if panel_settings.auto_run_enabled and not self.is_running:
+                    # A cleanup poll may coincide with the forwarding tick.
+                    # Wait for it instead of skipping the whole forwarding interval.
+                    async with self.maintenance_lock:
+                        pass
                     started = await self.trigger(trigger="auto")
                     if started:
                         self.logger.info("自动转发任务已启动。")

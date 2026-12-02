@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from email.utils import format_datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict
+from time import time
+from typing import Any, Callable, Dict
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -23,8 +24,16 @@ from starlette.middleware.sessions import SessionMiddleware
 from .auth_security import LoginGuardStore, build_password_hash, ensure_auth_baseline, verify_password
 from .backup_manager import BackupManager
 from .checkpoint_store import ChannelCheckpointStore
-from .config_store import ConfigStore, parse_bool, parse_channel_sources, parse_csv, parse_int_csv
-from .forwarder_service import ForwarderRunner, resolve_identifiers_preview
+from .config_store import (
+    DEFAULT_CLEANUP_INTERVAL_DAYS,
+    ConfigStore,
+    parse_bool,
+    parse_channel_sources,
+    parse_csv,
+    parse_int_csv,
+    parse_non_negative_int,
+)
+from .forwarder_service import ForwarderRunner, _stale_lock_reason, resolve_identifiers_preview
 from .history_store import RunHistoryStore
 from .logging_utils import create_logger, rebind_logger_file_handler
 from .time_utils import now_shanghai_iso, timestamp_to_shanghai_iso
@@ -101,10 +110,12 @@ RSS_IMAGE_MEDIA_TYPES = {
     ".gif": "image/gif",
 }
 rss_refresh_task: asyncio.Task | None = None
+runtime_cleanup_task: asyncio.Task[None] | None = None
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    global runtime_cleanup_task
     config_store.ensure_directories()
     moved_sessions = config_store.migrate_legacy_session_files()
     if moved_sessions > 0:
@@ -119,11 +130,18 @@ async def on_startup() -> None:
     _prune_run_history_on_startup()
     _reconcile_source_config_on_startup()
     _clear_stale_forwarder_lock()
+    runtime_cleanup_task = asyncio.create_task(_auto_cleanup_loop())
     await runner.start()
 
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
+    if runtime_cleanup_task is not None:
+        runtime_cleanup_task.cancel()
+        try:
+            await runtime_cleanup_task
+        except asyncio.CancelledError:
+            pass
     await runner.stop()
 
 
@@ -1302,7 +1320,7 @@ async def run_now(request: Request):
 
     started = await runner.trigger(trigger="manual")
     if not started:
-        return redirect_with_message("/", "当前已有转发任务在运行。", "warn")
+        return redirect_with_message("/", "当前有转发任务或缓存清理正在运行。", "warn")
     return redirect_with_message("/", "转发任务已在后台启动。", "success")
 
 
@@ -1822,82 +1840,166 @@ async def plan_backup_save(request: Request):
     return redirect_with_message("/plan-backup", "计划与调度配置已保存。", "success")
 
 
-@app.post("/plan-backup/cleanup")
-async def cleanup_runtime_files(request: Request):
+@app.post("/plan-backup/cleanup/save")
+async def cleanup_schedule_save(request: Request):
     auth_redirect = auth_redirect_if_needed(request)
     if auth_redirect:
         return auth_redirect
+    form = await request.form()
+    try:
+        interval_days = _cleanup_interval_days(str(form.get("PANEL_CLEANUP_INTERVAL_DAYS", "")))
+    except ValueError as exc:
+        return redirect_with_message("/plan-backup", str(exc), "warn")
+    config_store.save_raw_config({"PANEL_CLEANUP_INTERVAL_DAYS": str(interval_days)})
+    return redirect_with_message("/plan-backup", "自动清理计划已保存。", "success")
 
+
+def _cleanup_interval_days(value: str) -> int:
+    return parse_non_negative_int(value, "自动清理间隔（天）", DEFAULT_CLEANUP_INTERVAL_DAYS)
+
+
+def _cleanup_schedule_file() -> Path:
+    return config_store.state_dir / "runtime_cleanup.timestamp"
+
+
+def _mark_cleanup_schedule(now: int) -> None:
+    path = _cleanup_schedule_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        temporary_path.write_text(str(now), encoding="utf-8")
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _cleanup_now() -> int:
+    return int(time())
+
+
+async def _run_auto_cleanup_if_due(clock: Callable[[], int] = _cleanup_now) -> None:
+    await _run_runtime_cleanup("自动", clock, scheduled=True)
+
+
+async def _auto_cleanup_loop() -> None:
+    while True:
+        try:
+            await _run_auto_cleanup_if_due()
+        except (OSError, ValueError):
+            logger.exception("自动清理检查失败，将稍后重试。")
+        await asyncio.sleep(60)
+
+
+async def _run_runtime_cleanup(
+    trigger: str, clock: Callable[[], int] = _cleanup_now, *, scheduled: bool = False
+) -> str | None:
+    # Reserve maintenance before yielding; all forwarding starts check this lock.
+    if runner.is_running or runner.maintenance_lock.locked():
+        return None
+    async with runner.maintenance_lock:
+        worker = asyncio.create_task(asyncio.to_thread(_cleanup_in_worker, trigger, clock, scheduled))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Give the thread time to finish and persist success before unlocking.
+            try:
+                await worker
+            except (OSError, ValueError):
+                logger.exception("关闭清理任务时发生错误。")
+            raise
+
+
+def _cleanup_in_worker(trigger: str, clock: Callable[[], int], scheduled: bool) -> str | None:
+    if scheduled:
+        interval_days = _cleanup_interval_days(config_store.load_raw_config()["PANEL_CLEANUP_INTERVAL_DAYS"])
+        if interval_days == 0:
+            return None
+        now = clock()
+        try:
+            previous = int(_cleanup_schedule_file().read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            # First installation: start counting now, rather than deleting on startup.
+            _mark_cleanup_schedule(now)
+            return None
+        if now - previous < interval_days * 24 * 60 * 60:
+            return None
+
+    lock_file = config_store.lock_file
+    if lock_file.exists() and _stale_lock_reason(lock_file) is None:
+        return None
+    removed_files, removed_dirs, recovered_bytes = _delete_runtime_files()
+    _mark_cleanup_schedule(clock())
+    recovered_mb = recovered_bytes / (1024 * 1024)
+    message = f"清理完成：删除文件 {removed_files} 个，删除目录 {removed_dirs} 个，释放约 {recovered_mb:.2f} MB。"
+    logger.info("%s%s", trigger, message)
+    return message
+
+
+def _delete_runtime_files() -> tuple[int, int, int]:
+    lock_file = config_store.lock_file
     removed_files = 0
     removed_dirs = 0
     recovered_bytes = 0
 
     def remove_file(path: Path) -> None:
         nonlocal removed_files, recovered_bytes
-        if not path.exists() or not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return
-        try:
-            recovered_bytes += path.stat().st_size
-        except OSError:
-            pass
-        path.unlink(missing_ok=True)
+        size = path.stat().st_size
+        path.unlink()
         removed_files += 1
+        recovered_bytes += size
 
     def remove_tree(path: Path) -> None:
         nonlocal removed_dirs, recovered_bytes
-        if not path.exists() or not path.is_dir():
-            return
-        try:
-            for item in path.rglob("*"):
-                if item.is_file():
-                    try:
-                        recovered_bytes += item.stat().st_size
-                    except OSError:
-                        pass
-            shutil.rmtree(path, ignore_errors=True)
-            removed_dirs += 1
-        except OSError:
-            shutil.rmtree(path, ignore_errors=True)
+        size = sum(item.stat().st_size for item in path.rglob("*") if not item.is_symlink() and item.is_file())
+        shutil.rmtree(path)
+        removed_dirs += 1
+        recovered_bytes += size
 
+    state_dir = config_store.state_dir
     downloads_dir = config_store.download_dir
-    if downloads_dir.exists():
-        for entry in downloads_dir.iterdir():
-            if entry.is_dir():
-                remove_tree(entry)
-            else:
-                remove_file(entry)
+    if not state_dir.is_symlink():
+        if downloads_dir.is_dir() and not downloads_dir.is_symlink():
+            for entry in downloads_dir.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    remove_tree(entry)
+                else:
+                    remove_file(entry)
+        if state_dir.is_dir():
+            for entry in state_dir.glob("tmp_*"):
+                if entry.is_dir() and not entry.is_symlink():
+                    remove_tree(entry)
+        remove_file(lock_file)
 
-    if config_store.state_dir.exists():
-        for entry in config_store.state_dir.iterdir():
-            if entry.name == "downloads":
-                continue
-            if entry.name.startswith("tmp_") and entry.is_dir():
-                remove_tree(entry)
+    # A journal or WAL can contain committed data or be used by a Telegram
+    # client outside the forwarder. Only delete sidecars of missing databases.
+    if not config_store.session_dir.is_symlink():
+        for session_file in (config_store.session_file, config_store.legacy_session_file):
+            if not session_file.exists() and not session_file.is_symlink():
+                for suffix in ("-journal", "-shm", "-wal"):
+                    remove_file(session_file.with_name(session_file.name + suffix))
 
-    if not runner.is_running and config_store.lock_file.exists():
-        remove_file(config_store.lock_file)
+    if not config_store.backups_dir.is_symlink():
+        for tmp_backup in config_store.backups_dir.glob("uploaded_restore_*.zip"):
+            remove_file(tmp_backup)
 
-    session_sidecars = [
-        Path(f"{config_store.session_base_path}.session-journal"),
-        Path(f"{config_store.session_base_path}.session-shm"),
-        Path(f"{config_store.session_base_path}.session-wal"),
-        Path(f"{config_store.legacy_session_base_path}.session-journal"),
-        Path(f"{config_store.legacy_session_base_path}.session-shm"),
-        Path(f"{config_store.legacy_session_base_path}.session-wal"),
-    ]
-    for sidecar in session_sidecars:
-        if sidecar.exists():
-            remove_file(sidecar)
+    return removed_files, removed_dirs, recovered_bytes
 
-    for tmp_backup in backup_manager.backups_dir.glob("uploaded_restore_*.zip"):
-        remove_file(tmp_backup)
 
-    recovered_mb = recovered_bytes / (1024 * 1024)
-    return redirect_with_message(
-        "/plan-backup",
-        f"清理完成：删除文件 {removed_files} 个，删除目录 {removed_dirs} 个，释放约 {recovered_mb:.2f} MB。",
-        "success",
-    )
+@app.post("/plan-backup/cleanup")
+async def cleanup_runtime_files(request: Request):
+    auth_redirect = auth_redirect_if_needed(request)
+    if auth_redirect:
+        return auth_redirect
+    try:
+        message = await _run_runtime_cleanup("手动")
+    except (OSError, ValueError):
+        logger.exception("手动清理失败。")
+        return redirect_with_message("/plan-backup", "清理未完成，请查看日志。", "error")
+    if message is None:
+        return redirect_with_message("/plan-backup", "当前有转发任务或缓存清理正在运行，请稍后重试。", "warn")
+    return redirect_with_message("/plan-backup", message, "success")
 
 
 @app.post("/backups/create")
@@ -1906,6 +2008,8 @@ async def create_backup(request: Request):
     auth_redirect = auth_redirect_if_needed(request)
     if auth_redirect:
         return auth_redirect
+    if runner.maintenance_lock.locked():
+        return redirect_with_message("/plan-backup", "当前正在清理缓存，请稍后再创建备份。", "warn")
 
     try:
         backup_file = backup_manager.create_backup()
@@ -1934,6 +2038,8 @@ async def delete_backup(request: Request, backup_name: str):
     if auth_redirect:
         return auth_redirect
 
+    if runner.maintenance_lock.locked():
+        return redirect_with_message("/plan-backup", "当前正在清理缓存，请稍后再删除备份。", "warn")
     deleted = backup_manager.delete_backup(backup_name)
     if deleted:
         return redirect_with_message("/plan-backup", f"备份已删除：{backup_name}", "success")
@@ -1946,8 +2052,8 @@ async def restore_backup(request: Request, backup_name: str):
     if auth_redirect:
         return auth_redirect
 
-    if runner.is_running:
-        return redirect_with_message("/plan-backup", "当前有转发任务运行中，请先停止后再恢复备份。", "warn")
+    if runner.is_running or runner.maintenance_lock.locked():
+        return redirect_with_message("/plan-backup", "当前有转发任务或缓存清理正在运行，请稍后再恢复备份。", "warn")
 
     backup_file = backup_manager.resolve_backup(backup_name)
     if backup_file is None:
@@ -1977,8 +2083,8 @@ async def restore_backup_upload(request: Request, file: UploadFile = File(...)):
     if auth_redirect:
         return auth_redirect
 
-    if runner.is_running:
-        return redirect_with_message("/plan-backup", "当前有转发任务运行中，请先停止后再恢复备份。", "warn")
+    if runner.is_running or runner.maintenance_lock.locked():
+        return redirect_with_message("/plan-backup", "当前有转发任务或缓存清理正在运行，请稍后再恢复备份。", "warn")
 
     if not file.filename or not file.filename.lower().endswith(".zip"):
         return redirect_with_message("/plan-backup", "请上传 .zip 备份文件。", "warn")
@@ -1987,6 +2093,9 @@ async def restore_backup_upload(request: Request, file: UploadFile = File(...)):
     if not payload:
         return redirect_with_message("/plan-backup", "上传的备份文件为空。", "warn")
 
+    # Recheck after the read; nothing yields while the archive is staged/restored.
+    if runner.is_running or runner.maintenance_lock.locked():
+        return redirect_with_message("/plan-backup", "当前有转发任务或缓存清理正在运行，请稍后再恢复备份。", "warn")
     backup_manager.ensure_directory()
     stamp = now_shanghai_iso().replace(" ", "_").replace(":", "")
     upload_backup = backup_manager.backups_dir / f"uploaded_restore_{stamp}.zip"
@@ -2063,6 +2172,8 @@ async def upload_session(request: Request, file: UploadFile = File(...)):
     if not payload:
         return redirect_with_message("/setup", "上传文件为空。", "error")
 
+    if runner.maintenance_lock.locked():
+        return redirect_with_message("/setup", "当前正在清理缓存，请稍后再上传会话。", "warn")
     config_store.session_dir.mkdir(parents=True, exist_ok=True)
     cleanup_candidates = [
         Path(f"{config_store.session_base_path}.session"),
@@ -2110,6 +2221,8 @@ async def delete_session_file(request: Request):
     auth_redirect = auth_redirect_if_needed(request)
     if auth_redirect:
         return auth_redirect
+    if runner.maintenance_lock.locked():
+        return redirect_with_message("/setup", "当前正在清理缓存，请稍后再删除会话。", "warn")
 
     candidates = [
         Path(f"{config_store.session_base_path}.session"),

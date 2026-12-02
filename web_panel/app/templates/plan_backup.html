@@ -70,8 +70,16 @@
 
         <article class="card">
             <h3>清理垃圾与缓存</h3>
-            <p class="field-hint">清理下载缓存、临时恢复包、会话 sidecar 文件和无效锁文件。</p>
-            <form method="post" action="/plan-backup/cleanup">
+            <p class="field-hint">清理下载缓存、临时恢复包、孤立的会话辅助文件和无效锁文件；不影响正式备份和 RSS 缓存。</p>
+            <form method="post" action="/plan-backup/cleanup/save" aria-label="自动清理设置">
+                <label for="cleanup-interval-days">
+                    自动清理间隔（天）
+                    <input type="number" id="cleanup-interval-days" name="PANEL_CLEANUP_INTERVAL_DAYS" min="0" step="1" required aria-describedby="cleanup-interval-hint" value="{{ config['PANEL_CLEANUP_INTERVAL_DAYS'] }}">
+                    <small class="field-hint" id="cleanup-interval-hint">默认每 20 天执行一次；0 表示关闭。转发运行中会顺延，手动清理成功后重新计时。</small>
+                </label>
+                <button type="submit">保存清理计划</button>
+            </form>
+            <form method="post" action="/plan-backup/cleanup" aria-label="手动清理">
                 <button class="button-danger" type="submit" onclick="return confirm('确认执行垃圾/缓存清理吗？');">执行清理</button>
             </form>
         </article>
